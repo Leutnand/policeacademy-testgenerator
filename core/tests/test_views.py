@@ -1,5 +1,6 @@
 """Tests zu Auswertung, Verwaltungsansichten und Einstellungen."""
 
+import re
 from decimal import Decimal
 from tempfile import TemporaryDirectory
 
@@ -130,6 +131,146 @@ class SubmissionAndPoolViewTests(TestCase):
             self.client.get(detail_url), f'name="score_{test.submissions.get().pk}"'
         )
         self.assertContains(self.client.get(detail_url), 'value="1.25"')
+
+    def _grading_test(self, *, can_grade=True):
+        """Legt einen abgegebenen Test und einen angemeldeten Prüfer für Punkterasterfälle an."""
+        user = get_user_model().objects.create_user(username="raster-reviewer")
+        question_pool = QuestionPool.objects.create(name="Punkteraster")
+        rights = ["view_submissions", "grade"] if can_grade else ["view_submissions"]
+        user.user_permissions.add(
+            *[
+                Permission.objects.get(
+                    content_type__app_label="core",
+                    codename=pool_permission_codename(right, question_pool),
+                )
+                for right in rights
+            ]
+        )
+        test = TestSession.objects.create(
+            created_by=user,
+            question_pool=question_pool,
+            otp_hash=make_password("135790"),
+            examinee_name="Cadet Raster",
+            status=TestSession.Status.COMPLETED,
+            completed_at=timezone.now(),
+        )
+        self.client.force_login(user)
+        return test
+
+    def _graded_answer(self, test, position, points, score, **extra):
+        """Erzeugt eine Antwort mit gegebener Punktzahl der Frage und gespeicherter Bewertung."""
+        question = TestQuestion.objects.create(
+            test=test,
+            position=position,
+            text=f"Rasterfrage {position}",
+            question_type=Question.Type.SHORT,
+            points=points,
+        )
+        return Submission.objects.create(
+            test=test,
+            test_question=question,
+            answer={"value": "x"},
+            score=score,
+            **extra,
+        )
+
+    def _score_input(self, response, answer):
+        """Liest Schrittweite und Vorbelegung des Punktefelds einer Antwort aus dem HTML."""
+        match = re.search(
+            rf'name="score_{answer.pk}"[^>]*step="([^"]*)"[^>]*value="([^"]*)"',
+            response.content.decode(),
+        )
+        self.assertIsNotNone(match, f"Punktefeld für Antwort {answer.pk} fehlt")
+        return match.groups()
+
+    def test_server_enforces_quarter_point_grid(self):
+        """Werte außerhalb des 0,25-Rasters werden auch ohne Browserprüfung abgelehnt."""
+        test = self._grading_test()
+        answer = self._graded_answer(
+            test, 1, Decimal("2"), None, needs_manual_grading=True
+        )
+        detail_url = reverse("submission_detail", args=[test.pk])
+        self.assertEqual(
+            self._score_input(self.client.get(detail_url), answer), ("0.25", "")
+        )
+        for invalid in ("1.33", "1.333", "0.001"):
+            response = self.client.post(detail_url, {f"score_{answer.pk}": invalid})
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, "in Schritten von 0,25")
+            answer.refresh_from_db()
+            self.assertIsNone(answer.score)
+            self.assertTrue(answer.needs_manual_grading)
+        self.assertFalse(AuditLog.objects.filter(action="submission.graded").exists())
+        response = self.client.post(detail_url, {f"score_{answer.pk}": "1.250"})
+        self.assertRedirects(response, f"{detail_url}#score-save-top")
+        answer.refresh_from_db()
+        self.assertEqual(answer.score, Decimal("1.25"))
+        log = AuditLog.objects.get(action="submission.graded")
+        self.assertEqual(log.metadata["new_score"], "1.25")
+
+    def test_stored_off_grid_score_does_not_block_grading(self):
+        """Ein früher gespeicherter Wert wie 1,10 blockiert das Speichern anderer Antworten nicht."""
+        test = self._grading_test()
+        legacy = self._graded_answer(test, 1, Decimal("2"), Decimal("1.10"))
+        pending = self._graded_answer(
+            test, 2, Decimal("2"), None, needs_manual_grading=True
+        )
+        detail_url = reverse("submission_detail", args=[test.pk])
+        response = self.client.get(detail_url)
+        self.assertEqual(self._score_input(response, legacy), ("0.01", "1.10"))
+        self.assertEqual(self._score_input(response, pending), ("0.25", ""))
+        response = self.client.post(
+            detail_url,
+            {f"score_{legacy.pk}": "1.10", f"score_{pending.pk}": "1.5"},
+        )
+        self.assertRedirects(response, f"{detail_url}#score-save-top")
+        legacy.refresh_from_db()
+        pending.refresh_from_db()
+        self.assertEqual(legacy.score, Decimal("1.10"))
+        self.assertIsNone(legacy.graded_by)
+        self.assertEqual(pending.score, Decimal("1.50"))
+        # Wer den Altwert ändert, muss einen Wert im Raster wählen.
+        response = self.client.post(
+            detail_url,
+            {f"score_{legacy.pk}": "1.33", f"score_{pending.pk}": "1.5"},
+        )
+        self.assertContains(response, "in Schritten von 0,25")
+        legacy.refresh_from_db()
+        self.assertEqual(legacy.score, Decimal("1.10"))
+
+    def test_off_grid_question_points_allow_full_credit(self):
+        """Fragen mit z. B. 1,10 Punkten erlauben 0,01-Schritte bis zur vollen Punktzahl."""
+        test = self._grading_test()
+        auto_graded = self._graded_answer(test, 1, Decimal("1.10"), Decimal("1.10"))
+        manual = self._graded_answer(
+            test, 2, Decimal("1.10"), None, needs_manual_grading=True
+        )
+        detail_url = reverse("submission_detail", args=[test.pk])
+        response = self.client.get(detail_url)
+        self.assertEqual(self._score_input(response, auto_graded), ("0.01", "1.10"))
+        self.assertEqual(self._score_input(response, manual), ("0.01", ""))
+        response = self.client.post(
+            detail_url,
+            {f"score_{auto_graded.pk}": "1.10", f"score_{manual.pk}": "1.105"},
+        )
+        self.assertContains(response, "in Schritten von 0,01")
+        response = self.client.post(
+            detail_url,
+            {f"score_{auto_graded.pk}": "1.10", f"score_{manual.pk}": "1.10"},
+        )
+        self.assertRedirects(response, f"{detail_url}#score-save-top")
+        manual.refresh_from_db()
+        self.assertEqual(manual.score, Decimal("1.10"))
+
+    def test_read_only_view_shows_zero_points_as_graded(self):
+        """Ohne Korrekturrecht erscheinen 0 Punkte als Bewertung, nicht als offen."""
+        test = self._grading_test(can_grade=False)
+        self._graded_answer(test, 1, Decimal("2"), Decimal("0"))
+        self._graded_answer(test, 2, Decimal("2"), None, needs_manual_grading=True)
+        response = self.client.get(reverse("submission_detail", args=[test.pk]))
+        self.assertContains(response, "<strong>0,00 / 2,00</strong>")
+        self.assertContains(response, "<strong>Noch nicht bewertet / 2,00</strong>")
+        self.assertNotContains(response, 'name="score_')
 
     def test_examinee_name_can_only_be_changed_with_its_own_pool_permission(self):
         """Namenänderung ist gesondert berechtigt, protokolliert und zeigt sich sofort."""

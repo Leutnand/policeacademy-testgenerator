@@ -32,10 +32,12 @@ from ..permissions import (
     pool_permission_codename,
 )
 from ..services import (
+    FINE_SCORE_STEP,
     TestGenerationError,
     evaluate_result,
     generate_test,
     grade_answer,
+    score_step,
 )
 from ..throttle import otp_is_locked, reserve_otp_attempt, reset_otp_attempts
 from .common import _parse_filter_date, _query_without_page, require_capability
@@ -700,6 +702,11 @@ def delete_test(request, test_id):
     return redirect("submissions")
 
 
+def _decimal_label(value):
+    """Formatiert Punktwerte für Fehlermeldungen mit deutschem Dezimalkomma."""
+    return str(value).replace(".", ",")
+
+
 @login_required
 @require_http_methods(["GET", "POST"])
 def submission_detail(request, test_id):
@@ -759,19 +766,26 @@ def submission_detail(request, test_id):
             raw_score = request.POST[field_name].strip()
             if not raw_score:
                 continue
+            points = answer.test_question.points
+            step = score_step(points)
             try:
                 score = Decimal(raw_score)
                 if (
                     not score.is_finite()
                     or score < 0
-                    or score > answer.test_question.points
+                    or score > points
+                    # Früher gespeicherte Werte außerhalb des Rasters bleiben gültig,
+                    # solange sie unverändert zurückkommen.
+                    or (score % step != 0 and score != answer.score)
                 ):
                     raise InvalidOperation
+                score = score.quantize(FINE_SCORE_STEP)
             except (InvalidOperation, ValueError):
                 messages.error(
                     request,
                     f"Bitte für Frage {answer.test_question.position} eine gültige Punktzahl "
-                    f"zwischen 0 und {answer.test_question.points} angeben. Es wurde nichts gespeichert.",
+                    f"zwischen 0 und {_decimal_label(points)} in Schritten von "
+                    f"{_decimal_label(step)} angeben. Es wurde nichts gespeichert.",
                 )
                 break
             if score != answer.score or answer.needs_manual_grading:
@@ -851,6 +865,12 @@ def submission_detail(request, test_id):
             answer.form_score_is_posted = answer.pk in score_values
             answer.form_score = score_values.get(answer.pk, answer.score)
     for answer in answers:
+        # Ein gespeicherter Altwert außerhalb des Rasters darf die Browserprüfung
+        # des gesamten Formulars nicht blockieren; der Server prüft das Raster ohnehin.
+        step = score_step(answer.test_question.points)
+        if answer.score is not None and answer.score % step != 0:
+            step = FINE_SCORE_STEP
+        answer.score_input_step = str(step)
         # Verbindet gespeicherte Optionsindizes mit den internen Lösungsschlüsseln für die Korrektursicht.
         if answer.test_question.question_type in (
             Question.Type.SINGLE,

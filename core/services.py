@@ -11,9 +11,21 @@ from django.db import transaction
 
 from .models import Question, QuestionPool, TestQuestion, TestSession
 
+SCORE_STEP = Decimal("0.25")
+FINE_SCORE_STEP = Decimal("0.01")
+
 
 class TestGenerationError(ValueError):
     """Fachlicher Fehler, wenn die angeforderte Fragenanzahl unmöglich ist."""
+
+
+def score_step(points: Decimal | int) -> Decimal:
+    """Liefert die Schrittweite, in der Punkte für eine Frage vergeben werden.
+
+    Bewertet wird in Viertelpunkten. Ist die Frage selbst nicht auf Viertelpunkte
+    ausgelegt (z. B. 1,10 Punkte), gilt 0,01, damit die volle Punktzahl erreichbar bleibt.
+    """
+    return SCORE_STEP if Decimal(points) % SCORE_STEP == 0 else FINE_SCORE_STEP
 
 
 def generate_test(

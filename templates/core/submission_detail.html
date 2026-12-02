@@ -82,8 +82,8 @@
                        name="score_{{ answer.pk }}"
                        min="0"
                        max="{{ answer.test_question.points|unlocalize }}"
-                       step="0.25"
-                       value="{% if answer.form_score_is_posted %}{{ answer.form_score }}{% else %}{{ answer.score|unlocalize|default_if_none:'' }}{% endif %}"
+                       step="{{ answer.score_input_step }}"
+                       value="{% if answer.form_score_is_posted %}{{ answer.form_score }}{% else %}{{ answer.score|default_if_none:''|unlocalize }}{% endif %}"
                        placeholder="Noch nicht bewertet">
                 <span>/ {{ answer.test_question.points }}</span>
               </div>
@@ -91,7 +91,7 @@
             {% if answer.graded_by %}<small class="muted">Zuletzt angepasst von {{ answer.graded_by.username }}{% if answer.graded_at %} · {{ answer.graded_at|date:'d.m.Y H:i' }}{% endif %}</small>{% elif answer.needs_manual_grading %}<small class="status-pill pending">Manuelle Korrektur erforderlich</small>{% elif answer.score is not None %}<small class="muted">Aktuelle Bewertung: {{ answer.score }} Punkte</small>{% else %}<small class="muted">Noch keine Punkte gespeichert</small>{% endif %}
           </div>
         {% else %}
-          <div class="review-grade-form"><span class="small-caps">PUNKTE</span><strong>{{ answer.score|default:'Noch nicht bewertet' }} / {{ answer.test_question.points }}</strong></div>
+          <div class="review-grade-form"><span class="small-caps">PUNKTE</span><strong>{% if answer.score is None %}Noch nicht bewertet{% else %}{{ answer.score }}{% endif %} / {{ answer.test_question.points }}</strong></div>
         {% endif %}
       </article>
     {% empty %}<div class="empty-state">Zu diesem Test wurden keine Antworten gespeichert.</div>{% endfor %}
